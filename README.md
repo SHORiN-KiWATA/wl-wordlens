@@ -1,104 +1,146 @@
 # wl-wordlens
 
-Wayland 桌面截图识图翻译工具。拖选屏幕区域，AI 结合图片背景和上下文翻译内容，结果在浮动面板中实时显示。
+`wl-wordlens` 是一个面向 Wayland 桌面的截图识图翻译工具。运行后使用
+`slurp` 选择屏幕区域，程序通过 `grim` 截图并将图片发送到支持视觉输入的
+OpenAI-compatible Chat Completions API，随后在 GTK4 窗口中流式显示结果。
+
+## 功能
+
+- 使用 `slurp` 和 `grim` 截取 Wayland 屏幕区域
+- 支持 OpenAI-compatible `/chat/completions` 接口
+- 支持多个 Provider、模型和 API Key
+- 在多次启动之间轮询可用端点
+- 请求失败后临时冷却对应端点并自动尝试下一个端点
+- 在终端 TUI 中管理 Provider、模型、提示词和请求参数
+- 使用 Markdown 语法解析结果，并转换为 Pango markup 显示
 
 ## 依赖
 
-### 系统包
+- Python 3
+- `grim`
+- `slurp`
+- `gtk4`
+- `python-gobject`
+- `python-requests`
+- `python-markdown-it-py`
 
-```
-grim slurp gtk4-layer-shell python-gobject python-requests
-```
-
-Arch Linux:
+在 Arch Linux 上安装运行依赖：
 
 ```bash
-sudo pacman -S grim slurp gtk4-layer-shell python-gobject python-requests
+sudo pacman -S grim slurp gtk4 python-gobject python-requests python-markdown-it-py
 ```
 
-### Python
+## 安装
 
-- Python 3.12+
-- `requests`
-- `PyGObject` (gi)
-- `markdown-it-py`
+仓库中的 `wl-wordlens` 是可直接执行的单文件 Python 脚本：
+
+```bash
+install -Dm755 wl-wordlens ~/.local/bin/wl-wordlens
+```
+
+也可以使用 AUR 包 `wl-wordlens-git` 安装。
 
 ## 使用
+
+启动截图翻译：
 
 ```bash
 wl-wordlens
 ```
 
-1. 鼠标拖选屏幕上包含英文的区域
-2. 浮动面板实时显示 AI 识图翻译结果
-3. 按 `Esc` 或点 `✕` 关闭
+操作流程：
+
+1. 使用鼠标选择要识别的屏幕区域。
+2. 等待模型返回结果。
+3. 在 GTK4 窗口中查看流式输出。
+4. 按 `Esc` 或关闭窗口退出。
+
+可用命令：
+
+```text
+wl-wordlens              启动截图翻译
+wl-wordlens config       打开配置 TUI
+wl-wordlens tui          打开配置 TUI
+wl-wordlens status       显示当前配置摘要
+wl-wordlens help         显示帮助
+```
 
 ## 配置
 
-配置文件默认存放在：
+首次运行时会自动创建配置文件：
 
 ```text
 ~/.config/wordlens/state.json
 ```
 
-运行时的 endpoint 轮询位置和失败冷却记录存放在：
+可以通过环境变量指定其他位置：
 
-```text
-${XDG_CACHE_HOME:-~/.cache}/wordlens/scheduler.json
+```bash
+WORDLENS_CONFIG=/path/to/state.json wl-wordlens
 ```
 
-打开配置 TUI：
+运行以下命令打开配置 TUI：
 
 ```bash
 wl-wordlens config
 ```
 
-查看当前配置：
+配置 TUI 支持：
 
-```bash
-wl-wordlens status
-```
-
-默认 Provider 使用 opencodezen 的多模态 MiMo 模型：
-
-```text
-mimo-v2.5-free
-```
-
-TUI 支持：
-
-- 三栏浏览、添加、编辑和删除 Provider
-- 刷新、按组织浏览和搜索模型列表
-- 使用 `Tab` 勾选 Provider 下可用的模型
-- 配置由多个 Provider / 模型组成的多模态模型池
-- 在主菜单统一保存，退出时可以放弃全部未保存修改
+- 添加、编辑和删除 Provider
+- 从 Provider 获取模型列表，并按组织浏览或搜索
+- 勾选 Provider 下可用的模型
+- 从多个 Provider、模型和 API Key 组成端点池
 - 编辑 System Prompt 和 User Prompt
-- 调整 temperature 和 reasoning_effort
+- 设置 `temperature` 和 `reasoning_effort`
+- 保存全部修改，或放弃本次修改后退出
 
-Provider 的 `API Keys` 支持逗号或换行分隔，也可以使用 `$env:NAME` 引用环境变量。例如：
+Provider 请求地址需要是OpenAI-compatible Chat Completions 接口；程序发送包含文本和 base64 PNG 图片的`messages`，并要求服务端返回 SSE 流。
+
+### API Key
+
+一个 Provider 可以配置多个 API Key。Key 之间可使用逗号或换行分隔：
 
 ```text
 sk-key-1
 sk-key-2, sk-key-3
+```
+
+也可以使用 `$env:变量名` 从环境变量读取一个或多个 Key：
+
+```text
 $env:OPENAI_API_KEYS
 ```
 
-每个“Provider / 模型 / API Key”会成为一个等权 endpoint。`wl-wordlens` 在多次独立启动之间持久化轮询位置；遇到 `401`、`403` 或 `429` 时会将对应 endpoint 冷却 10 分钟，连接错误、`408` 和 `5xx` 冷却 2 分钟，并自动尝试下一个 endpoint。
+例如：
 
-## 技术细节
+```bash
+export OPENAI_API_KEYS='sk-key-1,sk-key-2'
+wl-wordlens
+```
 
-- **截图**: `slurp` 选区 + `grim` 区域截图
-- **AI 模型**: 默认 opencodezen `mimo-v2.5-free`
-- **API**: OpenAI-compatible 多模态 `/chat/completions`，SSE 流式传输
-- **UI**: GTK4 + gtk4-layer-shell，Wayland overlay 层浮动面板
-- **配置 UI**: curses TUI，运行 `wl-wordlens config` 打开
-- **流式显示**: 后台线程解析 SSE，通过 `GLib.idle_add` 回调主线程更新 UI
-- **Markdown 渲染**: 使用 `markdown-it-py` 解析 Markdown，转为 Pango markup 在 `Gtk.Label` 中渲染（标题、粗体、斜体、行内代码、列表、代码块、引用等）
+每个 Provider、模型和 API Key 的组合都是一个独立端点。程序会持久化轮询位置；
+遇到 `401`、`403`、`429`、配额或鉴权错误时冷却 10 分钟，遇到连接错误、
+`408`、超时或 `5xx` 时冷却 2 分钟，然后尝试下一个端点。
+
+## 缓存
+
+端点轮询位置和冷却状态保存在：
+
+```text
+${XDG_CACHE_HOME:-~/.cache}/wordlens/scheduler.json
+```
+
+可以通过 `WORDLENS_SCHEDULER_CACHE` 指定其他文件：
+
+```bash
+WORDLENS_SCHEDULER_CACHE=/tmp/wordlens-scheduler.json wl-wordlens
+```
 
 ## 项目结构
 
-```
-Wordlens/
-├── wl-wordlens    # 单文件实现
+```text
+wl-wordlens/
+├── wl-wordlens
 └── README.md
 ```
