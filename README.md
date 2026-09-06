@@ -8,6 +8,8 @@ OpenAI-compatible Chat Completions API，随后在 GTK4 窗口中流式显示结
 
 - 使用 `slurp` 和 `grim` 截取 Wayland 屏幕区域
 - 支持 OpenAI-compatible `/chat/completions` 接口
+- 支持本机 CLI 作为供应商：`claude`（Claude Code）、`codex`、`agy`（Antigravity）、`opencode`、`miyu`，装了就自动出现在供应商列表里，用它们已登录的额度
+- 自动读取 [Miyu](https://github.com/SHORiN-KiWATA/Miyu) 的供应商配置（`~/.miyu/config/config.jsonc`），以 `miyu_<id>` 的名字只读导入，只带能看图的模型
 - 支持多个 Provider、模型和 API Key
 - 在多次启动之间轮询可用端点
 - 请求失败后临时冷却对应端点并自动尝试下一个端点
@@ -64,6 +66,19 @@ wl-wordlens tui          打开配置 TUI
 wl-wordlens status       显示当前配置摘要
 wl-wordlens help         显示帮助
 ```
+
+## 本机 CLI 与 Miyu 供应商
+
+`wl-wordlens config` → “供应商和模型”里，带 `[CLI]` 标签的是 PATH 上找到的本机 CLI，带 `[Miyu]` 标签的是从 Miyu 配置镜像来的条目。两类都是只读、每次启动自动同步，只需要用 Tab 勾选模型，再在“配置多模态模型”里激活。
+
+| 供应商 | 图片怎么送 |
+|---|---|
+| Claude Code (`claude`) | stream-json 内嵌 base64，流式输出 |
+| Codex (`codex`) | `codex exec -i` 附件 |
+| Antigravity (`agy`) | 临时图片文件，模型自己用工具查看，流式输出 |
+| opencode / Miyu | 临时图片文件，模型自己用工具查看 |
+
+Miyu 里 protocol 为 `claude-code` / `antigravity` / `codex` 的中转线也会映射成对应的本机 CLI；Anthropic Messages 和 Responses 协议的供应商不会导入（本工具只说 OpenAI chat 格式）。
 
 ## 配置
 

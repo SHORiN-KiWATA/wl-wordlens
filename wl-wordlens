@@ -11,6 +11,8 @@ import locale
 import os
 import queue
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,6 +43,44 @@ CACHE_DIR = os.path.join(
 SCHEDULER_CACHE = os.environ.get(
     "WORDLENS_SCHEDULER_CACHE", os.path.join(CACHE_DIR, "scheduler.json")
 )
+MODELS_CACHE_DIR = os.path.join(CACHE_DIR, "models")
+MIYU_HOME = os.environ.get("MIYU_HOME", os.path.expanduser("~/.miyu"))
+MIYU_CONFIG = os.path.join(MIYU_HOME, "config", "config.jsonc")
+CLI_TIMEOUT = 180
+
+# 本机 CLI 后端：把已登录的 claude / codex / agy / opencode / miyu 当作供应商。
+# 请求是一次性的，图片按各家的方式送入：claude 走 stream-json 内嵌 base64，
+# codex 用 -i，agy / opencode / miyu 靠自己的读文件工具看临时图片。
+CLI_BACKENDS = {
+    "claude-code": {
+        "id": "claude_code", "name": "Claude Code CLI", "binary": "claude",
+        "models": ["sonnet", "opus", "haiku", "fable"], "default": "sonnet",
+    },
+    "codex": {
+        "id": "codex", "name": "Codex CLI", "binary": "codex",
+        "models": ["gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4-mini"], "default": "gpt-5.6-terra",
+    },
+    "antigravity": {
+        "id": "antigravity", "name": "Antigravity CLI (agy)", "binary": "agy",
+        "models": ["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low", "gemini-3.1-pro-high"],
+        "default": "gemini-3.8-flash-high",
+    },
+    "opencode": {
+        "id": "opencode", "name": "opencode CLI", "binary": "opencode",
+        "models": ["opencode/big-pickle", "opencode/mimo-v2.5-free"], "default": "opencode/big-pickle",
+    },
+    "miyu": {
+        "id": "miyu", "name": "Miyu (uses Miyu current model)", "binary": "miyu",
+        "models": ["auto"], "default": "auto",
+    },
+}
+PROTOCOL_ALIASES = {
+    "": "openai", "auto": "openai", "openai": "openai", "openai-chat": "openai",
+    "claude-code": "claude-code", "claude-code-cli": "claude-code",
+    "codex": "codex", "codex-cli": "codex",
+    "antigravity": "antigravity", "antigravity-cli": "antigravity", "agy": "antigravity",
+    "opencode": "opencode", "miyu": "miyu",
+}
 
 DEFAULT_SYSTEM_PROMPT = """\
 你是一个翻译助手，结合图片背景、上下文，将非中文的内容翻译为中文。
@@ -57,6 +97,7 @@ DEFAULT_STATE = {
     "profiles": {
         "opencodezen": {
             "name": "opencodezen",
+            "protocol": "openai",
             "api_url": "https://opencode.ai/zen/v1/chat/completions",
             "api_key": "public",
             "model": "mimo-v2.5-free",
@@ -101,6 +142,7 @@ def _deep_merge(default, data):
 def load_state():
     if not os.path.exists(CONFIG_FILE):
         state = json.loads(json.dumps(DEFAULT_STATE, ensure_ascii=False))
+        sync_external_profiles(state)
         save_state(state)
         return state
     try:
@@ -113,8 +155,217 @@ def load_state():
     state = _deep_merge(DEFAULT_STATE, data)
     if "active_models" not in data:
         state.pop("active_models", None)
+    sync_external_profiles(state)
     normalize_state(state)
     return state
+
+
+def profile_protocol(profile):
+    return PROTOCOL_ALIASES.get(str(profile.get("protocol", "")).strip().lower(), "openai")
+
+
+def is_cli_protocol(protocol):
+    return protocol in CLI_BACKENDS
+
+
+def profile_binary(profile):
+    protocol = profile_protocol(profile)
+    return str(profile.get("binary", "")).strip() or CLI_BACKENDS.get(protocol, {}).get("binary", "")
+
+
+def profile_tag(profile):
+    source = profile.get("source", "")
+    if source == "miyu":
+        return "Miyu"
+    if is_cli_protocol(profile_protocol(profile)):
+        return "CLI"
+    return ""
+
+
+def strip_jsonc(text):
+    """去掉 // 与 /* */ 注释（跳过字符串内部），Miyu 的 config.jsonc 用。"""
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def cli_model_catalog(protocol):
+    """本机 CLI 的模型清单：能问命令的就问（缓存一天），否则用预置列表。"""
+    backend = CLI_BACKENDS.get(protocol)
+    if not backend:
+        return []
+    cache_file = os.path.join(MODELS_CACHE_DIR, f"{protocol}.json")
+    try:
+        if time.time() - os.path.getmtime(cache_file) < 86400:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            if isinstance(cached, list) and cached:
+                return cached
+    except (OSError, ValueError):
+        pass
+    models = []
+    try:
+        if protocol == "codex":
+            out = subprocess.run(["codex", "debug", "models"], capture_output=True, text=True, timeout=20).stdout
+            models = [m.get("slug", "") for m in json.loads(out).get("models", [])
+                      if isinstance(m, dict) and m.get("visibility") != "hide" and m.get("slug")]
+        elif protocol == "antigravity":
+            out = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=20).stdout
+            models = [line.split("\t", 1)[0].strip() for line in out.splitlines()
+                      if line.strip() and not line.startswith("Fetching")]
+        elif protocol == "opencode":
+            out = subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=20).stdout
+            models = [line.split()[0] for line in out.splitlines() if line.strip()]
+    except Exception:
+        models = []
+    if models:
+        try:
+            os.makedirs(MODELS_CACHE_DIR, exist_ok=True)
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump(models, f)
+        except OSError:
+            pass
+        return models
+    return list(backend["models"])
+
+
+def builtin_cli_profiles():
+    """PATH 上找得到的 CLI 各生成一个 profile。"""
+    profiles = {}
+    for protocol, backend in CLI_BACKENDS.items():
+        if not shutil.which(backend["binary"]):
+            continue
+        profiles[backend["id"]] = {
+            "name": backend["name"],
+            "protocol": protocol,
+            "api_url": "",
+            "api_key": "",
+            "model": backend["default"],
+            "models": [],
+            "catalog": list(backend["models"]),
+            "multimodal": True,
+            "source": "builtin",
+        }
+    return profiles
+
+
+def miyu_profiles():
+    """只读导入 Miyu 的供应商：id 前缀 miyu_；只带能看图的模型；CLI 中转线映射到同名协议。"""
+    try:
+        with open(MIYU_CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.loads(strip_jsonc(f.read()))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(cfg, dict):
+        return {}
+    plugins = cfg.get("plugins") if isinstance(cfg.get("plugins"), dict) else {}
+    profiles = {}
+    for prov in cfg.get("providers") or []:
+        if not isinstance(prov, dict) or prov.get("enabled", True) is False:
+            continue
+        raw_id = str(prov.get("id", "")).strip()
+        if not raw_id:
+            continue
+        raw_protocol = str(prov.get("protocol", "")).strip().lower()
+        base_url = str(prov.get("base_url", "")).strip().rstrip("/")
+        if raw_protocol in ("", "auto"):
+            if "anthropic" in base_url.lower():
+                continue  # wl-wordlens 只会说 OpenAI chat 格式
+            protocol = "openai"
+        else:
+            protocol = PROTOCOL_ALIASES.get(raw_protocol)
+            if protocol is None or protocol == "openai" and raw_protocol not in ("openai", "openai-chat"):
+                continue  # anthropic / openai-responses 等不支持
+        modalities = prov.get("model_modalities") if isinstance(prov.get("model_modalities"), dict) else {}
+        catalog = []
+        for model in list(prov.get("models") or []) + [prov.get("default_model", "")]:
+            model = str(model or "").strip()
+            if not model or model in catalog:
+                continue
+            mods = modalities.get(model)
+            if isinstance(mods, list) and "image" not in mods:
+                continue
+            catalog.append(model)
+        if not catalog and not is_cli_protocol(protocol):
+            continue
+        if is_cli_protocol(protocol) and not catalog:
+            catalog = list(CLI_BACKENDS[protocol]["models"])
+        binary = ""
+        plugin_key = {"claude-code": "claude_code", "antigravity": "antigravity", "codex": "codex"}.get(protocol)
+        if plugin_key and isinstance(plugins.get(plugin_key), dict):
+            binary = str(plugins[plugin_key].get("binary", "")).strip()
+        if is_cli_protocol(protocol) and not shutil.which(binary or CLI_BACKENDS[protocol]["binary"]):
+            continue
+        pid = "miyu_" + re.sub(r"[^a-zA-Z0-9_]", "_", raw_id)
+        api_key = prov.get("api_key") or ""
+        if not api_key and "opencode.ai/zen" in base_url:
+            api_key = "public"
+        profiles[pid] = {
+            "name": f"{prov.get('display_name') or raw_id} (Miyu)",
+            "protocol": protocol,
+            # Miyu 的 base_url 是 API 根（如 .../v4、.../v1、api.deepseek.com），直接拼 chat/completions
+            "api_url": (base_url if base_url.lower().endswith("/chat/completions") else base_url + "/chat/completions") if protocol == "openai" else "",
+            "api_key": api_key,
+            "binary": binary,
+            "model": str(prov.get("default_model") or (catalog[0] if catalog else "")),
+            "models": [],
+            "catalog": catalog,
+            "multimodal": True,
+            "source": "miyu",
+        }
+    return profiles
+
+
+def sync_external_profiles(state):
+    """每次加载时刷新内置 CLI 与 Miyu 镜像：元数据以外部为准，用户勾选的 models / model 保留。"""
+    profiles = state.setdefault("profiles", {})
+    external = {}
+    external.update(builtin_cli_profiles())
+    external.update(miyu_profiles())
+    for pid, fresh in external.items():
+        old = profiles.get(pid) or {}
+        kept_models = [m for m in old.get("models", []) if m in fresh["catalog"]] if old else []
+        merged = dict(fresh)
+        merged["models"] = kept_models
+        if old.get("model") in fresh["catalog"]:
+            merged["model"] = old["model"]
+        profiles[pid] = merged
+    # 外部已不存在的镜像条目连同其激活项一起清理
+    for pid in list(profiles):
+        prof = profiles[pid]
+        if prof.get("source") in ("builtin", "miyu") and pid not in external:
+            profiles.pop(pid)
+            state["active_models"] = [
+                item for item in state.get("active_models", []) if item.get("profile_id") != pid
+            ]
+    if state.get("active_profile") not in profiles:
+        state["active_profile"] = "opencodezen" if "opencodezen" in profiles else next(iter(profiles), "")
 
 
 def normalize_state(state):
@@ -200,6 +451,8 @@ def resolved_api_keys(profile_id, profile):
             keys.append(item)
     if not keys and profile_id == "opencodezen":
         keys = ["public"]
+    if not keys and is_cli_protocol(profile_protocol(profile)):
+        keys = [""]
     return keys
 
 
@@ -379,7 +632,13 @@ def parse_models(data):
     return []
 
 
-def fetch_models(api_url, api_key):
+def fetch_models(api_url, api_key, profile=None):
+    if profile is not None:
+        protocol = profile_protocol(profile)
+        if profile.get("source") == "miyu":
+            return list(profile.get("catalog", [])), None
+        if is_cli_protocol(protocol):
+            return cli_model_catalog(protocol), None
     url = api_url.strip()
     lower = url.lower()
     is_anthropic = "anthropic" in lower or lower.endswith("/messages")
@@ -453,6 +712,196 @@ def grim_capture(geometry):
 
 # ── 流式 API 调用 ─────────────────────────────────────────────────────
 
+def _run_cli(argv, stdin_text=None, cwd=None, timeout=CLI_TIMEOUT, on_line=None):
+    """跑一个 CLI 子进程；stdout 按行交给 on_line（可选），返回 (returncode, stdout_text, stderr_tail)。"""
+    proc = subprocess.Popen(
+        argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", start_new_session=True,
+    )
+    stderr_chunks = []
+
+    def drain_stderr():
+        for line in proc.stderr:
+            stderr_chunks.append(line)
+            if len(stderr_chunks) > 200:
+                del stderr_chunks[:100]
+
+    threading.Thread(target=drain_stderr, daemon=True).start()
+    try:
+        proc.stdin.write(stdin_text or "")
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+    deadline = time.time() + timeout
+    out_lines = []
+    timer = threading.Timer(timeout, lambda: os.killpg(proc.pid, 9) if proc.poll() is None else None)
+    timer.daemon = True
+    timer.start()
+    try:
+        for line in proc.stdout:
+            out_lines.append(line)
+            if on_line:
+                on_line(line)
+        proc.wait()
+    finally:
+        timer.cancel()
+    if time.time() >= deadline and proc.returncode in (-9, 137):
+        raise RuntimeError(f"timed out after {timeout}s")
+    return proc.returncode, "".join(out_lines), "".join(stderr_chunks[-8:]).strip()
+
+
+def _effort_arg(settings):
+    effort = str(settings.get("reasoning_effort", "none")).strip().lower()
+    return effort if effort in ("low", "medium", "high", "xhigh", "max") else ""
+
+
+def cli_vision(endpoint, settings, png_bytes, emit):
+    """本机 CLI 后端的一次性识图。emit(text) 收正文片段；失败抛异常。"""
+    profile = endpoint["profile"]
+    protocol = profile_protocol(profile)
+    model = endpoint["model"]
+    binary = profile_binary(profile)
+    if not shutil.which(binary):
+        raise RuntimeError(f"command not found: {binary}")
+    system_prompt = settings.get("system_prompt", DEFAULT_SYSTEM_PROMPT)
+    user_prompt = settings.get("user_prompt", "解释一下")
+    effort = _effort_arg(settings)
+    with tempfile.TemporaryDirectory(prefix="wordlens-") as workdir:
+        image_path = os.path.join(workdir, "capture.png")
+        with open(image_path, "wb") as f:
+            f.write(png_bytes)
+
+        if protocol == "claude-code":
+            argv = [binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                    "--verbose", "--include-partial-messages", "--no-session-persistence",
+                    "--strict-mcp-config", "--tools", "", "--model", model, "--system-prompt", system_prompt]
+            if effort:
+                argv += ["--effort", effort]
+            payload = json.dumps({
+                "type": "user",
+                "message": {"role": "user", "content": [
+                    {"type": "text", "text": user_prompt},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                 "data": base64.b64encode(png_bytes).decode()}},
+                ]},
+            }, ensure_ascii=False) + "\n"
+            got = []
+            final = {}
+
+            def on_line(line):
+                line = line.strip()
+                if not line:
+                    return
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    return
+                kind = event.get("type")
+                if kind == "stream_event":
+                    inner = event.get("event") or {}
+                    if inner.get("type") == "content_block_delta":
+                        text = (inner.get("delta") or {}).get("text")
+                        if text:
+                            got.append(text)
+                            emit(text)
+                elif kind == "result":
+                    final.update(event)
+
+            rc, _, err = _run_cli(argv, payload, cwd=workdir, on_line=on_line)
+            if final.get("is_error") or (rc != 0 and not got):
+                raise RuntimeError(final.get("result") or err or f"claude exited with {rc}")
+            if not got and final.get("result"):
+                emit(str(final["result"]))
+            return
+
+        if protocol == "codex":
+            sys_file = os.path.join(workdir, "instructions.md")
+            with open(sys_file, "w", encoding="utf-8") as f:
+                f.write(system_prompt)
+            out_file = os.path.join(workdir, "answer.txt")
+            argv = [binary, "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+                    "--color", "never", "-s", "read-only", "-C", workdir, "-m", model,
+                    "-c", f'model_instructions_file="{sys_file}"', "-c", "project_doc_max_bytes=0",
+                    "-i", image_path, "-o", out_file, "-"]
+            if effort:
+                argv += ["-c", f'model_reasoning_effort="{effort}"']
+            rc, _, err = _run_cli(argv, user_prompt, cwd=workdir)
+            text = ""
+            try:
+                with open(out_file, "r", encoding="utf-8") as f:
+                    text = f.read().strip()
+            except OSError:
+                pass
+            if not text:
+                raise RuntimeError(err or f"codex exited with {rc}")
+            emit(text)
+            return
+
+        # 下面三条线没有图片入口，让模型用自己的读文件工具看临时图片
+        message = (
+            f"{system_prompt}\n\n---\n\n{user_prompt}\n\n"
+            f"图片文件在 {image_path} ，请先用你的工具查看它，然后按上面的要求输出。"
+        )
+        if protocol == "antigravity":
+            argv = [binary, "--print=", "--input-format", "stream-json", "--output-format", "stream-json",
+                    "--model", model, "--dangerously-skip-permissions", "--add-dir", workdir,
+                    "--print-timeout", f"{CLI_TIMEOUT}s"]
+            if effort and effort in ("low", "medium", "high"):
+                argv += ["--effort", effort]
+            payload = json.dumps({"event": "user", "message": {"content": [{"type": "text", "text": message}]}},
+                                 ensure_ascii=False) + "\n"
+            got = []
+            final = {}
+
+            def on_line(line):
+                line = line.strip()
+                if not line:
+                    return
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    return
+                if event.get("event") == "step_update":
+                    step = event.get("step_update") or {}
+                    text = (step.get("agent_response") or {}).get("text_delta") or step.get("text_delta")
+                    if text and step.get("step_type") in (None, "agent_response"):
+                        got.append(text)
+                        emit(text)
+                elif event.get("event") == "result":
+                    final.update(event.get("result") or {})
+
+            rc, _, err = _run_cli(argv, payload, cwd=workdir, on_line=on_line)
+            if final.get("status") not in (None, "SUCCESS") or (rc != 0 and not got):
+                raise RuntimeError(final.get("error") or err or f"agy exited with {rc}")
+            if not got and final.get("response"):
+                emit(str(final["response"]))
+            return
+
+        if protocol == "opencode":
+            env_prefix = []
+            argv = [binary, "run", "--pure", "-m", model, "--dir", workdir]
+            env = dict(os.environ, OPENCODE_DISABLE_PROJECT_CONFIG="1", OPENCODE_DISABLE_CLAUDE_CODE="1",
+                       OPENCODE_DISABLE_LSP_DOWNLOAD="1")
+            proc = subprocess.run(argv, input=message, capture_output=True, text=True, cwd=workdir,
+                                  timeout=CLI_TIMEOUT, env=env)
+            text = proc.stdout.strip()
+            if proc.returncode != 0 or not text:
+                raise RuntimeError(proc.stderr.strip()[-400:] or f"opencode exited with {proc.returncode}")
+            emit(text)
+            return
+
+        if protocol == "miyu":
+            proc = subprocess.run([binary, "--stdout", "ask", message], capture_output=True, text=True,
+                                  cwd=workdir, timeout=CLI_TIMEOUT)
+            text = proc.stdout.strip()
+            if proc.returncode != 0 or not text:
+                raise RuntimeError(proc.stderr.strip()[-400:] or f"miyu exited with {proc.returncode}")
+            emit(text)
+            return
+
+    raise RuntimeError(f"unsupported protocol: {protocol}")
+
+
 def stream_vision(image_b64, state, on_content, on_done, on_error):
     """后台线程：流式调用 API，通过回调更新 UI。"""
     errors = []
@@ -460,10 +909,16 @@ def stream_vision(image_b64, state, on_content, on_done, on_error):
     if not endpoints:
         GLib.idle_add(on_error, "没有可用 Provider/模型/API Key，请运行 wl-wordlens config 配置")
         return
+    png_bytes = base64.b64decode(image_b64)
     for endpoint in ordered_endpoints(endpoints):
         try:
             profile = endpoint["profile"]
             settings = state.get("settings", {})
+            if is_cli_protocol(profile_protocol(profile)):
+                cli_vision(endpoint, settings, png_bytes, lambda text: GLib.idle_add(on_content, text))
+                mark_endpoint_success(endpoint)
+                GLib.idle_add(on_done)
+                return
             api_url = profile.get("api_url", "")
             api_key = endpoint["api_key"]
             model = endpoint["model"]
@@ -1120,7 +1575,7 @@ def provider_model_browser(stdscr, state):
 
         def worker():
             keys = resolved_api_keys(profile_id, profile)
-            models, err = fetch_models(profile.get("api_url", ""), keys[0] if keys else "")
+            models, err = fetch_models(profile.get("api_url", ""), keys[0] if keys else "", profile)
             fetch_queue.put((seq, models, err))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1160,7 +1615,8 @@ def provider_model_browser(stdscr, state):
         profile_lines = []
         for pid in provider_ids:
             marker = "* " if any(item.get("profile_id") == pid for item in state.get("active_models", [])) else "  "
-            profile_lines.append(marker + profiles[pid].get("name", pid))
+            tag = profile_tag(profiles[pid])
+            profile_lines.append(marker + profiles[pid].get("name", pid) + (f"  [{tag}]" if tag else ""))
         model_lines = []
         if provider_ids:
             profile_id = provider_ids[provider_idx]
@@ -1239,6 +1695,8 @@ def provider_model_browser(stdscr, state):
             pid = provider_ids[provider_idx]
             if pid == "opencodezen":
                 msgbox(stdscr, "不可删除", "默认 Provider opencodezen 会作为兜底配置保留。")
+            elif profiles[pid].get("source") in ("builtin", "miyu"):
+                msgbox(stdscr, "不可删除", "这是本机 CLI 或来自 Miyu 配置的条目，会自动同步，不能删除。")
             else:
                 profiles.pop(pid, None)
                 state["active_models"] = [item for item in state.get("active_models", []) if item.get("profile_id") != pid]
@@ -1262,6 +1720,9 @@ def provider_model_browser(stdscr, state):
                     profiles[pid]["model"] = model
         elif code in (10, 13, ord("i")) and col == 0 and provider_ids:
             old_id = provider_ids[provider_idx]
+            if profiles[old_id].get("source") in ("builtin", "miyu"):
+                msgbox(stdscr, "只读", "本机 CLI 条目按 PATH 自动生成；Miyu 条目请在 miyu config 里修改。")
+                continue
             new_id = add_or_edit_provider(stdscr, state, old_id)
             if new_id:
                 provider_ids = list(state["profiles"])
@@ -1307,6 +1768,7 @@ def add_or_edit_provider(stdscr, state, pid):
     models = list(dict.fromkeys([*old_models, *([model] if model else [])]))
     profiles[new_pid] = {
         "name": res[1].strip() or new_pid,
+        "protocol": "openai",
         "api_url": normalize_api_url(res[2]),
         "api_key": res[3].strip(),
         "model": model,
@@ -1404,6 +1866,7 @@ def format_status(state, active, profile):
     )
     return "\n".join([
         f"Active Provider : {active} ({profile.get('name', active)})",
+        f"Protocol        : {profile_protocol(profile)}" + (f" [{profile_tag(profile)}]" if profile_tag(profile) else ""),
         f"Active Models   : {len(state.get('active_models', []))}",
         f"Endpoints       : {len(endpoints)}",
         f"API Keys        : {key_count}",
