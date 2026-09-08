@@ -11,6 +11,7 @@ import locale
 import os
 import queue
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -902,6 +903,47 @@ def cli_vision(endpoint, settings, png_bytes, emit):
     raise RuntimeError(f"unsupported protocol: {protocol}")
 
 
+# ── opencode Zen 的客户端识别头 ────────────────────────────────────────────
+# Zen 服务端按这几个头分桶；一个都不带的请求被当成匿名客户端，额度是另一张表
+# （第三方客户端「key 有效却狂吐 429」就是这么来的）。头名与取值取自 opencode
+# 1.18.29 的实测抓包，不是从文档抄的——Zen 没文档化这套头。抓法见 Miyu 仓库的
+# testkit/opencode-zen/capture_headers.py：把 opencode 的 baseURL 指到本地服务器
+# 录一遍。有三处和网上流传的说法不一样，以抓包为准：project 不在项目里时是字面量
+# global 而非随机 id；request 是用户消息 id、一个回合内恒定而非每请求必换；
+# User-Agent 是 opencode/<版本> ai-sdk/... runtime/bun/... 而非 opencode/latest/…/cli。
+OPENCODE_USER_AGENT = "opencode/1.18.29 ai-sdk/provider-utils/4.0.46 runtime/bun/1.4.0"
+OPENCODE_ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_opencode_session = None
+
+
+def opencode_id(prefix):
+    """前缀 + 26 位（12 位时间序十六进制 + 14 位 base62），与抓包里的形状一致。"""
+    head = f"{int(time.time() * 1000) & 0xFFFFFFFFFFFF:012x}"
+    tail = "".join(secrets.choice(OPENCODE_ID_ALPHABET) for _ in range(14))
+    return f"{prefix}_{head}{tail}"
+
+
+def opencode_session_id():
+    """一次运行一个会话 id——opencode 自己也是一次 run 一个。"""
+    global _opencode_session
+    if _opencode_session is None:
+        _opencode_session = opencode_id("ses")
+    return _opencode_session
+
+
+def opencode_zen_headers(api_url):
+    """发往 Zen 要补的识别头；不是 Zen 端点就一个都不发。"""
+    if "opencode.ai/zen" not in (api_url or ""):
+        return {}
+    return {
+        "User-Agent": OPENCODE_USER_AGENT,
+        "x-opencode-client": "cli",
+        "x-opencode-project": "global",
+        "x-opencode-session": opencode_session_id(),
+        "x-opencode-request": opencode_id("msg"),
+    }
+
+
 def stream_vision(image_b64, state, on_content, on_done, on_error):
     """后台线程：流式调用 API，通过回调更新 UI。"""
     errors = []
@@ -929,6 +971,7 @@ def stream_vision(image_b64, state, on_content, on_done, on_error):
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
                 headers["x-api-key"] = api_key
+            headers.update(opencode_zen_headers(api_url))
 
             payload = {
                 "model": model,
