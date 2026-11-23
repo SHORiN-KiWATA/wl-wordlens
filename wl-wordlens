@@ -45,13 +45,13 @@ SCHEDULER_CACHE = os.environ.get(
     "WORDLENS_SCHEDULER_CACHE", os.path.join(CACHE_DIR, "scheduler.json")
 )
 MODELS_CACHE_DIR = os.path.join(CACHE_DIR, "models")
-MIYU_HOME = os.environ.get("MIYU_HOME", os.path.expanduser("~/.miyu"))
-MIYU_CONFIG = os.path.join(MIYU_HOME, "config", "config.jsonc")
 CLI_TIMEOUT = 180
+# 只读导入供应商的两家：LiteMiyu、Miyu（2026 年起的新版）。profile 的 source 写的就是这两个名字。
+AGENT_SOURCES = ("litemiyu", "miyu")
 
-# 本机 CLI 后端：把已登录的 claude / codex / agy / opencode / miyu 当作供应商。
+# 本机 CLI 后端：把已登录的 claude / codex / agy / opencode / litemiyu / miyu 当作供应商。
 # 请求是一次性的，图片按各家的方式送入：claude 走 stream-json 内嵌 base64，
-# codex 用 -i，agy / opencode / miyu 靠自己的读文件工具看临时图片。
+# codex 用 -i，miyu 用 --file 附上图片，agy / opencode / litemiyu 靠自己的读文件工具看临时图片。
 CLI_BACKENDS = {
     "claude-code": {
         "id": "claude_code", "name": "Claude Code CLI", "binary": "claude",
@@ -70,6 +70,10 @@ CLI_BACKENDS = {
         "id": "opencode", "name": "opencode CLI", "binary": "opencode",
         "models": ["opencode/big-pickle", "opencode/mimo-v2.5-free"], "default": "opencode/big-pickle",
     },
+    "litemiyu": {
+        "id": "litemiyu", "name": "LiteMiyu (uses LiteMiyu current model)", "binary": "litemiyu",
+        "models": ["auto"], "default": "auto",
+    },
     "miyu": {
         "id": "miyu", "name": "Miyu (uses Miyu current model)", "binary": "miyu",
         "models": ["auto"], "default": "auto",
@@ -80,7 +84,7 @@ PROTOCOL_ALIASES = {
     "claude-code": "claude-code", "claude-code-cli": "claude-code",
     "codex": "codex", "codex-cli": "codex",
     "antigravity": "antigravity", "antigravity-cli": "antigravity", "agy": "antigravity",
-    "opencode": "opencode", "miyu": "miyu",
+    "opencode": "opencode", "litemiyu": "litemiyu", "miyu": "miyu",
 }
 
 DEFAULT_SYSTEM_PROMPT = """\
@@ -176,44 +180,13 @@ def profile_binary(profile):
 
 def profile_tag(profile):
     source = profile.get("source", "")
+    if source == "litemiyu":
+        return "LiteMiyu"
     if source == "miyu":
         return "Miyu"
     if is_cli_protocol(profile_protocol(profile)):
         return "CLI"
     return ""
-
-
-def strip_jsonc(text):
-    """去掉 // 与 /* */ 注释（跳过字符串内部），Miyu 的 config.jsonc 用。"""
-    out = []
-    i, n = 0, len(text)
-    in_str = False
-    while i < n:
-        c = text[i]
-        if in_str:
-            out.append(c)
-            if c == "\\" and i + 1 < n:
-                out.append(text[i + 1])
-                i += 2
-                continue
-            if c == '"':
-                in_str = False
-            i += 1
-            continue
-        if c == '"':
-            in_str = True
-            out.append(c)
-            i += 1
-        elif text.startswith("//", i):
-            j = text.find("\n", i)
-            i = n if j < 0 else j
-        elif text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            i = n if j < 0 else j + 2
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
 
 
 def cli_model_catalog(protocol):
@@ -262,6 +235,8 @@ def builtin_cli_profiles():
     for protocol, backend in CLI_BACKENDS.items():
         if not shutil.which(backend["binary"]):
             continue
+        if protocol == "miyu" and not miyu_is_current(backend["binary"]):
+            continue  # 旧版 Miyu（0.7.x）的命令行是另一套，不再支持
         profiles[backend["id"]] = {
             "name": backend["name"],
             "protocol": protocol,
@@ -276,79 +251,146 @@ def builtin_cli_profiles():
     return profiles
 
 
-def miyu_profiles():
-    """只读导入 Miyu 的供应商：id 前缀 miyu_；只带能看图的模型；CLI 中转线映射到同名协议。"""
+def miyu_is_current(binary="miyu"):
+    """PATH 上的 miyu 是不是新版（2026 年起，版本号是 年.月.序号）。"""
     try:
-        with open(MIYU_CONFIG, "r", encoding="utf-8") as f:
-            cfg = json.loads(strip_jsonc(f.read()))
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    found = re.search(r"(\d+)\.\d+", out)
+    return bool(found) and int(found.group(1)) >= 2026
+
+
+def _load_toml(path):
+    try:
+        import tomllib  # Python 3.11 起自带；更老的读不了，导入那一层就是空的
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except (ImportError, OSError, ValueError):
+        return {}
+
+
+def _load_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
     except (OSError, ValueError):
         return {}
-    if not isinstance(cfg, dict):
-        return {}
-    plugins = cfg.get("plugins") if isinstance(cfg.get("plugins"), dict) else {}
-    profiles = {}
-    for prov in cfg.get("providers") or []:
-        if not isinstance(prov, dict) or prov.get("enabled", True) is False:
-            continue
-        raw_id = str(prov.get("id", "")).strip()
-        if not raw_id:
-            continue
-        raw_protocol = str(prov.get("protocol", "")).strip().lower()
-        base_url = str(prov.get("base_url", "")).strip().rstrip("/")
-        if raw_protocol in ("", "auto"):
-            if "anthropic" in base_url.lower():
-                continue  # wl-wordlens 只会说 OpenAI chat 格式
-            protocol = "openai"
+
+
+def _agent_places(kind):
+    """LiteMiyu / Miyu 的配置、密钥、缓存在哪；Miyu 的数据根不是新版布局的不认。"""
+    home = os.path.expanduser("~")
+
+    def xdg(var, default):
+        value = os.environ.get(var, "")
+        return value if value.startswith("/") else os.path.join(home, default)
+
+    if kind == "litemiyu":
+        root = os.environ.get("LITEMIYU_HOME", "")
+        if root:
+            config_dir, cache_dir = os.path.join(root, "config"), os.path.join(root, "cache")
         else:
-            protocol = PROTOCOL_ALIASES.get(raw_protocol)
-            if protocol is None or protocol == "openai" and raw_protocol not in ("openai", "openai-chat"):
-                continue  # anthropic / openai-responses 等不支持
-        modalities = prov.get("model_modalities") if isinstance(prov.get("model_modalities"), dict) else {}
-        catalog = []
-        for model in list(prov.get("models") or []) + [prov.get("default_model", "")]:
-            model = str(model or "").strip()
-            if not model or model in catalog:
-                continue
-            mods = modalities.get(model)
-            if isinstance(mods, list) and "image" not in mods:
-                continue
-            catalog.append(model)
-        if not catalog and not is_cli_protocol(protocol):
+            config_dir = os.path.join(xdg("XDG_CONFIG_HOME", ".config"), "litemiyu")
+            cache_dir = os.path.join(xdg("XDG_CACHE_HOME", ".cache"), "litemiyu")
+        return os.path.join(config_dir, "config.toml"), os.path.join(config_dir, "secrets.toml"), cache_dir
+    root = os.environ.get("MIYU_HOME", "") or os.path.join(home, ".miyu")
+    if root.startswith("~"):
+        root = os.path.join(home, root[1:].lstrip("/"))
+    if not os.path.exists(os.path.join(root, ".miyu-layout")):
+        return None  # 旧版 0.7 的数据根：配置是另一种格式
+    return (os.path.join(root, "etc", "config.toml"), os.path.join(root, "etc", "private", "secrets.toml"),
+            os.path.join(root, "var", "cache"))
+
+
+# 没写地址、它们缓存的目录里也查不到时照这几家的（同 LiteMiyu 出厂的档案）。
+_KNOWN_API = {"deepseek": "https://api.deepseek.com", "openai": "https://api.openai.com/v1"}
+
+
+def agent_profiles(kind):
+    """只读导入 LiteMiyu / Miyu 的供应商：id 前缀 litemiyu_ / miyu_；只带 OpenAI chat 接口的、能看图的模型。
+
+    两家的配置是同一种 TOML：[providers.<id>] 的 driver / base_url / key / catalog，[models] chat。
+    没写 base_url 的照它们缓存的 models.dev 目录取地址；模型是配置里写了的加上它们拉过存下的列表，
+    目录里查得到、又不收图片的模型不带。"""
+    places = _agent_places(kind)
+    if not places:
+        return {}
+    config_path, secrets_path, cache_dir = places
+    cfg, keys = _load_toml(config_path), _load_toml(secrets_path)
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        return {}
+    catalog = _load_json(os.path.join(cache_dir, "models", "models-dev.json"))
+    if not isinstance(catalog, dict):
+        catalog = {}
+    chat = cfg.get("models", {}).get("chat") if isinstance(cfg.get("models"), dict) else None
+    label = "LiteMiyu" if kind == "litemiyu" else "Miyu"
+    profiles = {}
+    for raw_id, prov in providers.items():
+        if not isinstance(prov, dict):
             continue
-        if is_cli_protocol(protocol) and not catalog:
-            catalog = list(CLI_BACKENDS[protocol]["models"])
-        binary = ""
-        plugin_key = {"claude-code": "claude_code", "antigravity": "antigravity", "codex": "codex"}.get(protocol)
-        if plugin_key and isinstance(plugins.get(plugin_key), dict):
-            binary = str(plugins[plugin_key].get("binary", "")).strip()
-        if is_cli_protocol(protocol) and not shutil.which(binary or CLI_BACKENDS[protocol]["binary"]):
+        known_as = prov.get("catalog") if isinstance(prov.get("catalog"), str) else raw_id
+        entry = catalog.get(known_as) if isinstance(catalog.get(known_as), dict) else {}
+        driver = prov.get("driver") if isinstance(prov.get("driver"), str) else ""
+        if driver not in ("", "openai-chat") or (not driver and known_as == "anthropic"):
+            continue  # wl-wordlens 只会说 OpenAI chat 格式
+        base_url = prov.get("base_url") if isinstance(prov.get("base_url"), str) else ""
+        base_url = (base_url or entry.get("api") or _KNOWN_API.get(known_as, "")).strip().rstrip("/")
+        if not base_url:
             continue
-        pid = "miyu_" + re.sub(r"[^a-zA-Z0-9_]", "_", raw_id)
-        api_key = prov.get("api_key") or ""
+        api_key = ""
+        key = prov.get("key")
+        if isinstance(key, dict):
+            if isinstance(key.get("secret"), str):
+                api_key = keys.get(key["secret"]) if isinstance(keys.get(key["secret"]), str) else ""
+            elif isinstance(key.get("env"), str):
+                api_key = os.environ.get(key["env"], "")
         if not api_key and "opencode.ai/zen" in base_url:
             api_key = "public"
+        names = list(prov["models"]) if isinstance(prov.get("models"), dict) else []
+        listed = _load_json(os.path.join(cache_dir, "models", "providers", raw_id + ".json")).get("models")
+        for item in listed if isinstance(listed, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                names.append(item["id"])
+        default = chat[len(raw_id) + 1:] if isinstance(chat, str) and chat.startswith(raw_id + "/") else ""
+        known_models = entry.get("models") if isinstance(entry.get("models"), dict) else {}
+        models = []
+        for model in names + [default]:
+            if not model or model in models:
+                continue
+            facts = known_models.get(model) if isinstance(known_models.get(model), dict) else {}
+            inputs = facts.get("modalities", {}).get("input") if isinstance(facts.get("modalities"), dict) else None
+            if isinstance(inputs, list) and "image" not in inputs:
+                continue
+            models.append(model)
+        if not models:
+            continue
+        pid = kind + "_" + re.sub(r"[^a-zA-Z0-9_]", "_", raw_id)
+        name = prov.get("name") if isinstance(prov.get("name"), str) and prov.get("name") else raw_id
         profiles[pid] = {
-            "name": f"{prov.get('display_name') or raw_id} (Miyu)",
-            "protocol": protocol,
-            # Miyu 的 base_url 是 API 根（如 .../v4、.../v1、api.deepseek.com），直接拼 chat/completions
-            "api_url": (base_url if base_url.lower().endswith("/chat/completions") else base_url + "/chat/completions") if protocol == "openai" else "",
+            "name": f"{name} ({label})",
+            "protocol": "openai",
+            # 它们的 base_url 是 API 根（如 .../v4、.../v1、api.deepseek.com），直接拼 chat/completions
+            "api_url": base_url if base_url.lower().endswith("/chat/completions") else base_url + "/chat/completions",
             "api_key": api_key,
-            "binary": binary,
-            "model": str(prov.get("default_model") or (catalog[0] if catalog else "")),
+            "binary": "",
+            "model": default if default in models else models[0],
             "models": [],
-            "catalog": catalog,
+            "catalog": models,
             "multimodal": True,
-            "source": "miyu",
+            "source": kind,
         }
     return profiles
 
 
 def sync_external_profiles(state):
-    """每次加载时刷新内置 CLI 与 Miyu 镜像：元数据以外部为准，用户勾选的 models / model 保留。"""
+    """每次加载时刷新内置 CLI 与 LiteMiyu / Miyu 镜像：元数据以外部为准，用户勾选的 models / model 保留。"""
     profiles = state.setdefault("profiles", {})
     external = {}
     external.update(builtin_cli_profiles())
-    external.update(miyu_profiles())
+    for kind in AGENT_SOURCES:
+        external.update(agent_profiles(kind))
     for pid, fresh in external.items():
         old = profiles.get(pid) or {}
         kept_models = [m for m in old.get("models", []) if m in fresh["catalog"]] if old else []
@@ -360,7 +402,7 @@ def sync_external_profiles(state):
     # 外部已不存在的镜像条目连同其激活项一起清理
     for pid in list(profiles):
         prof = profiles[pid]
-        if prof.get("source") in ("builtin", "miyu") and pid not in external:
+        if prof.get("source") in ("builtin",) + AGENT_SOURCES and pid not in external:
             profiles.pop(pid)
             state["active_models"] = [
                 item for item in state.get("active_models", []) if item.get("profile_id") != pid
@@ -636,7 +678,7 @@ def parse_models(data):
 def fetch_models(api_url, api_key, profile=None):
     if profile is not None:
         protocol = profile_protocol(profile)
-        if profile.get("source") == "miyu":
+        if profile.get("source") in AGENT_SOURCES:
             return list(profile.get("catalog", [])), None
         if is_cli_protocol(protocol):
             return cli_model_catalog(protocol), None
@@ -838,7 +880,7 @@ def cli_vision(endpoint, settings, png_bytes, emit):
             emit(text)
             return
 
-        # 下面三条线没有图片入口，让模型用自己的读文件工具看临时图片
+        # agy、opencode、litemiyu 没有图片入口，让模型用自己的读文件工具看临时图片（miyu 用 --file 附）
         message = (
             f"{system_prompt}\n\n---\n\n{user_prompt}\n\n"
             f"图片文件在 {image_path} ，请先用你的工具查看它，然后按上面的要求输出。"
@@ -891,9 +933,23 @@ def cli_vision(endpoint, settings, png_bytes, emit):
             emit(text)
             return
 
+        if protocol == "litemiyu":
+            # litemiyu ask：话从标准输入读，回答在标准输出。它没有直接附图片的参数，让模型用读文件的工具看临时图片
+            # （所以用默认预设，不能 --bare）。每调一次 LiteMiyu 会留下一个会话。
+            proc = subprocess.run([binary, "ask", "--format", "text"], input=message, capture_output=True,
+                                  text=True, cwd=workdir, timeout=CLI_TIMEOUT)
+            text = proc.stdout.strip()
+            if proc.returncode != 0 or not text:
+                raise RuntimeError(proc.stderr.strip()[-400:] or f"litemiyu exited with {proc.returncode}")
+            emit(text)
+            return
+
         if protocol == "miyu":
-            proc = subprocess.run([binary, "--stdout", "ask", message], capture_output=True, text=True,
-                                  cwd=workdir, timeout=CLI_TIMEOUT)
+            # 新版 Miyu：miyu ask，图片用 --file 附上；不带人格、不进长期记忆。
+            argv = [binary, "ask", "--format", "text", "--no-persona", "--no-memory", "--from", "wl-wordlens",
+                    "--file", image_path]
+            proc = subprocess.run(argv, input=f"{system_prompt}\n\n---\n\n{user_prompt}", capture_output=True,
+                                  text=True, cwd=workdir, timeout=CLI_TIMEOUT)
             text = proc.stdout.strip()
             if proc.returncode != 0 or not text:
                 raise RuntimeError(proc.stderr.strip()[-400:] or f"miyu exited with {proc.returncode}")
@@ -1738,8 +1794,8 @@ def provider_model_browser(stdscr, state):
             pid = provider_ids[provider_idx]
             if pid == "opencodezen":
                 msgbox(stdscr, "不可删除", "默认 Provider opencodezen 会作为兜底配置保留。")
-            elif profiles[pid].get("source") in ("builtin", "miyu"):
-                msgbox(stdscr, "不可删除", "这是本机 CLI 或来自 Miyu 配置的条目，会自动同步，不能删除。")
+            elif profiles[pid].get("source") in ("builtin",) + AGENT_SOURCES:
+                msgbox(stdscr, "不可删除", "这是本机 CLI 或来自 LiteMiyu / Miyu 配置的条目，会自动同步，不能删除。")
             else:
                 profiles.pop(pid, None)
                 state["active_models"] = [item for item in state.get("active_models", []) if item.get("profile_id") != pid]
@@ -1763,8 +1819,8 @@ def provider_model_browser(stdscr, state):
                     profiles[pid]["model"] = model
         elif code in (10, 13, ord("i")) and col == 0 and provider_ids:
             old_id = provider_ids[provider_idx]
-            if profiles[old_id].get("source") in ("builtin", "miyu"):
-                msgbox(stdscr, "只读", "本机 CLI 条目按 PATH 自动生成；Miyu 条目请在 miyu config 里修改。")
+            if profiles[old_id].get("source") in ("builtin",) + AGENT_SOURCES:
+                msgbox(stdscr, "只读", "本机 CLI 条目按 PATH 自动生成；LiteMiyu / Miyu 的条目请在它们自己的配置界面里修改。")
                 continue
             new_id = add_or_edit_provider(stdscr, state, old_id)
             if new_id:

@@ -8,8 +8,8 @@ OpenAI-compatible Chat Completions API，随后在 GTK4 窗口中流式显示结
 
 - 使用 `slurp` 和 `grim` 截取 Wayland 屏幕区域
 - 支持 OpenAI-compatible `/chat/completions` 接口
-- 支持本机 CLI 作为供应商：`claude`（Claude Code）、`codex`、`agy`（Antigravity）、`opencode`、`miyu`，装了就自动出现在供应商列表里，用它们已登录的额度
-- 自动读取 [Miyu](https://github.com/SHORiN-KiWATA/Miyu) 的供应商配置（`~/.miyu/config/config.jsonc`），以 `miyu_<id>` 的名字只读导入，只带能看图的模型
+- 支持本机 CLI 作为供应商：`claude`（Claude Code）、`codex`、`agy`（Antigravity）、`opencode`、`litemiyu`、`miyu`，装了就自动出现在供应商列表里，用它们已登录的额度
+- 自动读取 [LiteMiyu](https://github.com/miyu-agent/litemiyu)（`~/.config/litemiyu/config.toml`）和 [Miyu](https://github.com/miyu-agent/miyu)（`~/.miyu/etc/config.toml`）的供应商配置，以 `litemiyu_<id>`、`miyu_<id>` 的名字只读导入，只带能看图的模型。在 LiteMiyu 里配好供应商以后这里不用再配一遍
 - 支持多个 Provider、模型和 API Key
 - 在多次启动之间轮询可用端点
 - 请求失败后临时冷却对应端点并自动尝试下一个端点
@@ -67,18 +67,21 @@ wl-wordlens status       显示当前配置摘要
 wl-wordlens help         显示帮助
 ```
 
-## 本机 CLI 与 Miyu 供应商
+## 本机 CLI 与 LiteMiyu、Miyu 的供应商
 
-`wl-wordlens config` → “供应商和模型”里，带 `[CLI]` 标签的是 PATH 上找到的本机 CLI，带 `[Miyu]` 标签的是从 Miyu 配置镜像来的条目。两类都是只读、每次启动自动同步，只需要用 Tab 勾选模型，再在“配置多模态模型”里激活。
+`wl-wordlens config` → “供应商和模型”里，带 `[CLI]` 标签的是 PATH 上找到的本机 CLI，带 `[LiteMiyu]`、`[Miyu]` 标签的是从 LiteMiyu、Miyu 的配置镜像来的条目。几类都是只读、每次启动自动同步，只需要用 Tab 勾选模型，再在“配置多模态模型”里激活。
 
 | 供应商 | 图片怎么送 |
 |---|---|
 | Claude Code (`claude`) | stream-json 内嵌 base64，流式输出 |
 | Codex (`codex`) | `codex exec -i` 附件 |
 | Antigravity (`agy`) | 临时图片文件，模型自己用工具查看，流式输出 |
-| opencode / Miyu | 临时图片文件，模型自己用工具查看 |
+| opencode / LiteMiyu (`litemiyu`) | 临时图片文件，模型自己用工具查看 |
+| Miyu (`miyu`) | `miyu ask --file` 附件 |
 
-Miyu 里 protocol 为 `claude-code` / `antigravity` / `codex` 的中转线也会映射成对应的本机 CLI；Anthropic Messages 和 Responses 协议的供应商不会导入（本工具只说 OpenAI chat 格式）。
+从 LiteMiyu、Miyu 导入的只有 OpenAI chat 接口的供应商（本工具只说这一种格式），Anthropic Messages 和 Responses 接口的不会导入。没写地址的供应商照它们缓存的模型目录取地址；模型是配置里写了的加上它们拉过的列表，目录里查得到、又不收图片的模型不带。读这两份配置（TOML）要 Python 3.11 以上。
+
+用 `litemiyu` 这个本机 CLI 时，每翻译一次 LiteMiyu 的会话列表里会多一个会话；想避免的话用上面导入的供应商。旧版 Miyu（0.7.x）不再支持。
 
 ## 配置
 
