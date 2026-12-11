@@ -1,12 +1,12 @@
 # wl-wordlens
 
-`wl-wordlens` 是一个面向 Wayland 桌面的截图识图翻译工具。运行后使用
-`slurp` 选择屏幕区域，程序通过 `grim` 截图并将图片发送到支持视觉输入的
+`wl-wordlens` 是一个面向 Wayland 桌面的截图识图翻译工具。运行后框选屏幕区域
+（niri 下用 niri 自带的截图界面，其它合成器用 `slurp` + `grim`），程序将图片发送到支持视觉输入的
 OpenAI-compatible Chat Completions API，随后在 GTK4 窗口中流式显示结果。
 
 ## 功能
 
-- 使用 `slurp` 和 `grim` 截取 Wayland 屏幕区域
+- niri（v25.11 及以上）下直接用 niri 自带的截图界面；其它 Wayland 合成器使用 `slurp` 和 `grim`
 - 支持 OpenAI-compatible `/chat/completions` 接口
 - 支持本机 CLI 作为供应商：`claude`（Claude Code）、`codex`、`agy`（Antigravity）、`opencode`、`litemiyu`、`miyu`，装了就自动出现在供应商列表里，用它们已登录的额度
 - 自动读取 [LiteMiyu](https://github.com/miyu-agent/litemiyu)（`~/.config/litemiyu/config.toml`）和 [Miyu](https://github.com/miyu-agent/miyu)（`~/.miyu/etc/config.toml`）的供应商配置，以 `litemiyu_<id>`、`miyu_<id>` 的名字只读导入，只带能看图的模型。在 LiteMiyu 里配好供应商以后这里不用再配一遍
@@ -19,8 +19,7 @@ OpenAI-compatible Chat Completions API，随后在 GTK4 窗口中流式显示结
 ## 依赖
 
 - Python 3
-- `grim`
-- `slurp`
+- `grim`、`slurp`（niri v25.11 及以上不需要）
 - `gtk4`
 - `python-gobject`
 - `python-requests`
@@ -31,6 +30,18 @@ OpenAI-compatible Chat Completions API，随后在 GTK4 窗口中流式显示结
 ```bash
 sudo pacman -S grim slurp gtk4 python-gobject python-requests python-markdown-it-py
 ```
+
+### 截图方式
+
+检测到 `$NIRI_SOCKET` 且 niri 版本不低于 25.11 时，用 niri 自带的截图界面：程序连上 niri 的
+事件流，打开截图界面并指定保存到临时目录，收到 `ScreenshotCaptured` 事件后读取这张图。截图界面里：
+
+- 空格 / 回车确认，会翻译这张截图
+- Esc 取消；niri 不会通知取消，程序最多再等 2 分钟后退出，期间再次运行 `wl-wordlens` 会直接替换掉它
+- Ctrl+C 只复制到剪贴板、不写文件，这样的截图不会被翻译
+- niri 的截图本身总会复制一份到剪贴板，这是 niri 的行为
+
+想强制指定截图方式可以设置环境变量 `WORDLENS_CAPTURE=niri` 或 `WORDLENS_CAPTURE=grim`。
 
 ## 安装
 
